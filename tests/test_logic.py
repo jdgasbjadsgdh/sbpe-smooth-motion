@@ -319,5 +319,35 @@ class Helpers(unittest.TestCase):
             ast.parse(f.read(), path, feature_version=(3, 6))
 
 
+class ModulePacing(unittest.TestCase):
+    """The BarSteak module counts as smoothing only with its jmp into itself at
+    both frame-pacing entries."""
+
+    def check(self, code, lo=0x10000000, hi=0x10100000, entry=0x465080):
+        mem = {entry + i: b for i, b in enumerate(code)}
+        u8 = lambda a: mem[a]                                              # noqa: E731
+        i32 = lambda a: int.from_bytes(bytes(mem[a + i] for i in range(4)), 'little', signed=True)  # noqa: E731
+        return M.jumps_into(u8, i32, entry, lo, hi)
+
+    def jmp(self, target, entry=0x465080):
+        return b'\xe9' + ((target - (entry + 5)) & 0xFFFFFFFF).to_bytes(4, 'little')
+
+    def test_jmp_into_the_module(self):
+        self.assertTrue(self.check(self.jmp(0x10001234)))
+
+    def test_jmp_elsewhere(self):
+        self.assertFalse(self.check(self.jmp(0x20001234)))
+        self.assertFalse(self.check(self.jmp(0x10100000)))
+
+    def test_stock_entry(self):
+        self.assertFalse(self.check(bytes.fromhex('5589e557565383ec1c')))
+
+    def test_entries_are_the_hooked_ones(self):
+        self.assertEqual(M.MODULE_PACING_ENTRIES, (0x465080, 0x4e09c0))
+
+    def test_not_windows_no_module(self):
+        self.assertIsNone(M.barsteak_module_state())
+
+
 if __name__ == '__main__':
     unittest.main()

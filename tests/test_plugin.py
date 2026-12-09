@@ -179,6 +179,27 @@ class Glue(unittest.TestCase):
         self.run_frames(100)
         self.assertEqual(p.state, 'active')
 
+    def test_barsteak_module_without_frame_pacing_smooths(self):
+        # USER-REPORTED 2026-12-09: still nothing smoothing on Windows. A module
+        # whose frame pacing is not in the game (fps_cap=1, hooks refused) does
+        # not smooth, so the plugin does, and says so on screen and in the log.
+        p = bind(self.sbpe, self.game, module=False)
+        self.game.set_host('193.122.239.245')
+        with self.assertLogs(level='INFO') as logs:
+            self.run_frames(150)
+        self.assertEqual(p.state, 'active')
+        self.assertTrue(any("frame pacing is not in the game" in line for line in logs.output), logs.output[-3:])
+        self.assertEqual(sum("frame pacing is not in the game" in line for line in logs.output), 1)
+        self.assertTrue(p.notice and p.notice[0].startswith('Smooth Motion on'), p.notice)
+
+    def test_no_module_on_barsteak_server_smooths_quietly(self):
+        p = bind(self.sbpe, self.game, module=None)
+        self.game.set_host('193.122.239.245')
+        with self.assertLogs(level='INFO') as logs:
+            self.run_frames(150)
+        self.assertEqual(p.state, 'active')
+        self.assertFalse(any("frame pacing" in line for line in logs.output))
+
     def test_defer_off(self):
         self.sbpe.write_config('[plugin_smooth_motion]\ndefer_to_barsteak = no\n')
         self.sbpe.mgr.reload()

@@ -26,9 +26,9 @@ exactly `smooth_motion.py`: SBPE silently skips `smooth_motion (1).py`,
 `smooth-motion.py` or `smooth_motion.py.txt`. SBPE 1.7.0 loads it within a few
 seconds, even while the game runs.
 
-Check that it loaded: the top of the screen says **`Smooth Motion 1.2 loaded:
+Check that it loaded: the top of the screen says **`Smooth Motion 1.3 loaded:
 it starts when you are in a world`** for 15 s, and `remote.log` has
-`loaded plugin_smooth_motion` and `Smooth Motion 1.2 ready`. In a world, that
+`loaded plugin_smooth_motion` and `Smooth Motion 1.3 ready`. In a world, that
 line says what it does each time that changes:
 
 | Line at the top of the screen | Meaning |
@@ -39,8 +39,12 @@ line says what it does each time that changes:
 | `Smooth Motion on (between; no extra frames: …)` | A different game build: smoothing works, extra frames don't. |
 | `Smooth Motion stopped after an error (see remote.log)` | Send `remote.log`. |
 
-On a BarSteak server there is no line in a world: BarSteak's built-in Smooth
-Motion (Graphics menu) does it instead, and `remote.log` says so. Anywhere
+On a BarSteak server with the BarSteak client there is no line in a world:
+BarSteak's built-in Smooth Motion does it instead (Graphics menu, "BarSteak
+Smooth Motion"), and `remote.log` says so. Since 1.3 the plugin waits only when
+the BarSteak module's frame pacing is really in the game (its jumps at
+`Stage::Run` and `WorldClient::doTimePasses`); with `fps_cap=1` or refused
+hooks the module does not smooth, so the plugin does and shows its line. Anywhere
 else, no line at all means SBPE did not load the file: check its name and folder.
 
 To update, replace the file. To uninstall, delete it. The game is then exactly
@@ -115,7 +119,7 @@ mode = between
 | `mode` | `between` | `between`, `ahead` or `off`. An unknown value logs a warning and uses `between`. |
 | `snap` | `64` | A step longer than this many pixels is drawn as is (no smoothing). |
 | `fps_max` | `300` | Most frames/s with extra frames, `0` to `300`. `0`: no extra frames. A value outside 0–300 logs a warning and is clamped. |
-| `defer_to_barsteak` | `yes` | In a BarSteak session with the BarSteak client module loaded, wait and let the module's own Smooth Motion (Graphics menu) do it. |
+| `defer_to_barsteak` | `yes` | In a BarSteak session where the BarSteak client module's frame pacing is in the game, wait and let the module's own Smooth Motion (Graphics menu) do it. A module without its frame pacing does not smooth, so the plugin does. |
 | `barsteak_servers` | `193.122.239.245` | Hosts treated as BarSteak, comma-separated. Localhost always is. |
 | `show_status` | `no` | Show `smooth between  300 fps  83 steps/s  0.21 ms` at the top right. |
 | `status_y`, `status_size` | `44`, `14` | Position and size of that line. |

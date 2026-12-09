@@ -48,9 +48,9 @@ class Notice(unittest.TestCase):
     def test_loaded_line_on_install(self):
         p = self.start()
         self.assertIsNotNone(p, 'SBPE 1.7.0 did not load plugins/smooth_motion.py')
-        self.assertEqual(p.notice[0], 'Smooth Motion 1.2 loaded: it starts when you are in a world')
+        self.assertEqual(p.notice[0], 'Smooth Motion %s loaded: it starts when you are in a world' % type(p).onInit.__globals__['VERSION'])
         p.onPresent()   # the title screen: SBPE calls onPresent every frame
-        self.assertIn('Smooth Motion 1.2 loaded: it starts when you are in a world', self.shown())
+        self.assertIn('Smooth Motion %s loaded: it starts when you are in a world' % type(p).onInit.__globals__['VERSION'], self.shown())
 
     def test_on_says_so_and_why_no_extra_frames(self):
         p = self.start()

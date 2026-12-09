@@ -3,10 +3,11 @@
 INSTALL: put this one file, named exactly smooth_motion.py, in your SBPE
 folder's `plugins` folder (SBPE skips names like "smooth_motion (1).py"). SBPE
 loads it within a few seconds, even while the game runs: the top of the screen
-says "Smooth Motion 1.2 loaded", and remote.log "loaded plugin_smooth_motion".
+says "Smooth Motion 1.3 loaded", and remote.log "loaded plugin_smooth_motion".
 In a world, that line says what it does (on, or nothing to smooth with VSync
-on). On a BarSteak server it shows nothing: BarSteak's own Smooth Motion is
-used (remote.log says so). Remove the file to uninstall.
+on). On a BarSteak server with the BarSteak client it shows nothing: BarSteak's
+own Smooth Motion is used (its Graphics menu row), unless the BarSteak module's
+frame pacing is missing, then this plugin smooths. Remove the file to uninstall.
 
 WHAT IT DOES: StarBreak moves the world in steps. When the game draws a frame
 between two steps, that frame normally shows the last step again. With this
@@ -58,7 +59,7 @@ from _remote import ffi, lib  # noqa: F401  (lib: SBPE's import contract)
 from manager import PluginBase
 import util
 
-VERSION = '1.2'
+VERSION = '1.3'
 MODES = {'between': 1, 'ahead': 2, 'off': 0}
 MP_PER_PX = 256            # position units per drawn pixel (BarSteak module: SMOOTH_SNAP = 64 * 256)
 MAX_STEP_MS = 60           # a longer step (a stall) is drawn as is
@@ -71,6 +72,11 @@ SHOWN_RATE = 0.25          # how fast the draw-to-screen time follows a change
 CONNECTED = 3              # ServerConnection::State CONNECTED
 LOCAL_HOSTS = ('127.0.0.1', 'localhost', '::1')
 BARSTEAK_MODULE = 'barsteak_client.dll'
+# The BarSteak module's frame pacing, which its Smooth Motion runs in, is a
+# jmp rel32 into the module at these two entries (barsteak_client.cpp
+# stage_run/time_passes; installed only when fps_cap is off and the code is
+# this build's). Without them the module does not smooth, so this plugin does.
+MODULE_PACING_ENTRIES = (0x465080, 0x4e09c0)   # Stage::Run, WorldClient::doTimePasses
 HOOKS_MARK = '_smooth_motion_hooks'
 
 # Extra frames (fps_max): drawn only inside the game's own sleep between steps.
@@ -357,17 +363,40 @@ def install_hooks(manager, plugin):
     return hooks
 
 
-def barsteak_module_loaded():
-    """Whether the BarSteak client module is in this process (Windows only)."""
-    if platform.system() != 'Windows':
+def jumps_into(read_u8, read_i32, entry, lo, hi):
+    """Whether the code at `entry` is a jmp rel32 to an address in [lo, hi)."""
+    if read_u8(entry) != 0xE9:
         return False
+    target = (entry + 5 + read_i32(entry + 1)) & 0xFFFFFFFF
+    return lo <= target < hi
+
+
+def barsteak_module_state(refs=None):
+    """None: no BarSteak client module in this process. True: it is loaded
+    and its frame pacing is in the game (it smooths BarSteak sessions itself,
+    as its Graphics menu row says). False: loaded without its frame pacing
+    (fps_cap=1, another game build, or its hooks were refused): it does not
+    smooth, and this plugin must not wait for it (USER-REPORTED 2026-12-09:
+    still nothing smoothing on Windows)."""
+    if platform.system() != 'Windows':
+        return None
     try:
         import ctypes
         k = ctypes.WinDLL('kernel32', use_last_error=True)
         k.GetModuleHandleW.restype = ctypes.c_void_p
         k.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
-        return bool(k.GetModuleHandleW(BARSTEAK_MODULE))
+        base = k.GetModuleHandleW(BARSTEAK_MODULE)
+        if not base:
+            return None
+        # Only this build's code is read: the module hooks nothing elsewhere.
+        if refs is None or any(int(ffi.cast('uintptr_t', refs[name])) != address for name, address in BUILD.items()):
+            return False
+        size = ctypes.c_uint32.from_address(base + ctypes.c_uint32.from_address(base + 0x3C).value + 0x50).value
+        u8 = lambda a: ctypes.c_uint8.from_address(a).value          # noqa: E731
+        i32 = lambda a: ctypes.c_int32.from_address(a).value         # noqa: E731
+        return all(jumps_into(u8, i32, entry, base, base + size) for entry in MODULE_PACING_ENTRIES)
     except Exception:
+        logging.exception('Smooth Motion: reading the BarSteak module failed; not waiting for it')
         return False
 
 
@@ -794,7 +823,7 @@ class Plugin(PluginBase):
         # One int32 pointer for all memory: mem[i] is the word at 4 * (i + 1).
         self.smoother = Smoother(ffi.cast('int32_t *', 4), layout)
         self.clock = time.perf_counter
-        self.module_check = barsteak_module_loaded
+        self.module_check = lambda: barsteak_module_state(self.refs)
         self.world = None
         self.new_frame = True
         self.failed = False
@@ -805,6 +834,7 @@ class Plugin(PluginBase):
         self._deferred = False
         self._module = None
         self._module_at = -1e9
+        self._module_noted = False
         self.shown = [None, None, None]  # ms from draw to on screen: frame between steps, step frame, extra frame
         self.frames = None           # extra frames (Frames), when the game's two calls could be taken
         self.extra_frame = False
@@ -873,7 +903,13 @@ class Plugin(PluginBase):
             if now - self._module_at >= 5.0:
                 self._module_at = now
                 self._module = self.module_check()
-            result = bool(self._module) and host_is_barsteak(self.host(wc), self.servers)
+            barsteak = host_is_barsteak(self.host(wc), self.servers)
+            result = bool(self._module) and barsteak
+            note = barsteak and self._module is False
+            if note and not self._module_noted:
+                logging.info('Smooth Motion: BarSteak session, but the BarSteak module\'s frame pacing is not in the '
+                             'game (fps_cap=1, or its hooks were refused: see BarSteak\'s client.log); this plugin smooths')
+            self._module_noted = note
         self._deferred = result
         return result
 
