@@ -294,3 +294,75 @@ class ExtraFrames(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+@unittest.skipUnless(fakegame.have_cffi(), 'cffi or SBPE cdefs missing')
+class VsyncDecision(unittest.TestCase):
+    """USER-REPORTED 2026-12-09 ("the fg doesnt work for windows still"; the
+    player's remote.log: 1.2 on, extra frames hooked, nothing after): 1.2 took
+    any one Present of 1.5 ms in the last 60 as VSync on. VSync is now the
+    game's own swap interval (SDL_GL_GetSwapInterval, as the Mac plugin reads
+    it); Presents that mostly wait still stop extra frames."""
+
+    def run_game(self, interval, n=4000, hitches=None, **kw):
+        """hitches=(every, slow_ms): every n-th of the game's own frames, a slow Present."""
+        run = Run()
+        self.addCleanup(run.close)
+        run.native.interval = interval
+        stock = Run(frames=False)
+        self.addCleanup(stock.close)
+        with self.assertLogs(level='INFO') as logs:
+            run.frames(n, **dict(kw, **self.slow(run, hitches)))
+        stock.frames(n, **dict(kw, **self.slow(stock, hitches)))
+        self.elapsed_s = (run.game.now_ms - run.game.shown[0]) / 1000.0
+        self.assertEqual(stock.game.step_log, run.game.step_log)
+        self.assertEqual(stock.game.sent, run.game.sent)
+        return run, stock, [r.getMessage() for r in logs.records]
+
+    @staticmethod
+    def slow(run, hitches):
+        """Only the game's own frames hitch, so both runs hitch on the same frames."""
+        if hitches is None:
+            return {}
+        every, slow_ms = hitches
+        count = [0]
+
+        def present():
+            if run.p.extra_frame:
+                return 0.1
+            count[0] += 1
+            return slow_ms if count[0] % every == 0 else 0.1
+        return {'present_ms': present}
+
+    def test_a_stray_slow_present_keeps_extra_frames(self):
+        for interval in (0, None):          # SDL asked, or not (Present times alone)
+            run, stock, logs = self.run_game(interval, hitches=(40, 2.0))
+            self.assertEqual(run.p.state, 'active')
+            self.assertIsNone(run.p.extras_key())
+            self.assertGreater(summary(run)['extra'], 500)
+            self.assertGreater(summary(run)['fps'], summary(stock)['fps'] + 50)
+            self.assertIn('up to 300 fps', run.p.notice[0])
+
+    def test_vsync_on_in_the_game(self):
+        run, stock, logs = self.run_game(1, present_ms=0.1)
+        self.assertEqual(run.p.extras_key(), 'vsync')
+        self.assertEqual(summary(run)['extra'], 0)
+        self.assertIn('Smooth Motion: on screen: Smooth Motion on (between; VSync is on, so no extra frames)', logs)
+
+    def test_driver_vsync_is_named(self):
+        run, stock, logs = self.run_game(0, vsync_ms=1000 / 60.0)
+        self.assertEqual(run.p.extras_key(), 'driver')
+        self.assertEqual(summary(run, skip=0)['extra'], 0)
+        self.assertEqual(stock.drawn, run.drawn)
+
+    def test_flapping_is_not_reexplained_each_frame(self):
+        run, stock, logs = self.run_game(0, hitches=(5, 2.0))   # 20 %: waits
+        on_screen = [m for m in logs if m.startswith('Smooth Motion: on screen')]
+        self.assertLessEqual(len(on_screen), 1 + self.elapsed_s / 5.0)
+
+    def test_first_stats_line_soon_after_smoothing_starts(self):
+        run, stock, logs = self.run_game(0, n=2000, present_ms=0.1)
+        self.assertLess(self.elapsed_s, 30)     # 1.2's first line came after 60 s
+        stats = [m for m in logs if m.startswith('Smooth Motion: active:')]
+        self.assertTrue(stats, logs)
+        self.assertIn('extra', stats[0])

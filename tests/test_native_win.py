@@ -75,6 +75,9 @@ class Kernel(object):
         self.SetWaitableTimer = Fn(set_timer)
         self.WaitForSingleObject = Fn(lambda *a: 0)
         self.Sleep = Fn(lambda ms: None)
+        self.sdl = 0x6c000000          # SDL2.dll, loaded by the game
+        self.GetModuleHandleW = Fn(lambda name: self.sdl if name == 'SDL2.dll' else 0)
+        self.GetProcAddress = Fn(lambda module, name: 0x6c012340 if name == b'SDL_GL_GetSwapInterval' else 0)
 
 
 class Ctypes(object):
@@ -82,7 +85,7 @@ class Ctypes(object):
 
     def __init__(self, mem):
         self.mem, self.kernel = mem, Kernel(mem)
-        for name in ('c_void_p', 'c_int', 'c_ulong', 'c_long', 'c_longlong', 'c_size_t', 'c_wchar_p', 'POINTER', 'byref'):
+        for name in ('c_void_p', 'c_int', 'c_ulong', 'c_long', 'c_longlong', 'c_size_t', 'c_wchar_p', 'c_char_p', 'POINTER', 'byref'):
             setattr(self, name, getattr(real_ctypes, name))
 
     def string_at(self, address, size):
@@ -250,6 +253,28 @@ class NativeOnWindowsMemory(unittest.TestCase):
         self.assertEqual((handle, due._obj.value), (0x48, -15000))
         n.box['nap'] = 0
         self.assertFalse(n.nap(0.0015))
+
+    def test_vsync_is_sdls_swap_interval(self):
+        """VSync as the game set it: SDL_GL_GetSwapInterval of the SDL2.dll already
+        loaded (nothing is loaded), read at most every INTERVAL_READ_S."""
+        n = self.native()
+        self.assertEqual(n.swap_interval(), 0)          # the fake pointer answers 0
+        k = self.ct.kernel
+        self.assertEqual(k.GetModuleHandleW.calls, [('SDL2.dll',)])
+        self.assertEqual(k.GetProcAddress.calls, [(0x6c000000, b'SDL_GL_GetSwapInterval')])
+        self.assertEqual([c for c in self.ffi.calls if c[0] == 0x6c012340], [(0x6c012340, ())])
+        n.swap_interval()
+        self.assertEqual(len([c for c in self.ffi.calls if c[0] == 0x6c012340]), 1)   # cached
+        n._interval_at = -1e9
+        n.swap_interval()
+        self.assertEqual(len([c for c in self.ffi.calls if c[0] == 0x6c012340]), 2)
+        self.assertEqual(len(k.GetProcAddress.calls), 1)                              # found once
+
+    def test_no_sdl_means_present_times_decide(self):
+        self.ct.kernel.sdl = 0
+        n = self.native()
+        self.assertIsNone(n.swap_interval())
+        self.assertEqual(self.ct.kernel.GetProcAddress.calls, [])
 
     def test_refuses_another_build(self):
         self.refs['XDL_Clear'] = Pointer('', 0x4e3400, [])

@@ -35,6 +35,7 @@ line says what it does each time that changes:
 | --- | --- |
 | `Smooth Motion on (between, up to 300 fps)` | Working, with extra frames. |
 | `Smooth Motion on (between; VSync is on, so no extra frames)` | Working on the game's own frames (a display over 60 Hz). Untick VSync for more frames. |
+| `Smooth Motion on (between; no extra frames: VSync is off, but frames wait for the display …)` | The graphics driver forces VSync (NVIDIA/AMD control panel): set it to "use the application setting" for StarBreak. |
 | `Smooth Motion: nothing to smooth, every frame is already a step (VSync on?)…` | VSync on a 60 Hz display: nothing to do. Untick VSync in Graphics. |
 | `Smooth Motion on (between; no extra frames: …)` | A different game build: smoothing works, extra frames don't. |
 | `Smooth Motion stopped after an error (see remote.log)` | Send `remote.log`. |
@@ -79,9 +80,14 @@ is **300**; any value from 0 to 300 works, and `0` turns extra frames off.
   slept, and only starts an extra frame that will be done 1 ms before then.
 - If a frame runs long anyway, extra frames pause for 2 s, longer each time it
   happens again (up to 60 s). `remote.log` says so.
-- No extra frames with VSync on (the plugin sees Present wait for the
-  display), while the plugin waits (60 Hz VSync, a BarSteak session), or in
-  `mode = off`.
+- No extra frames with VSync on (the game's swap interval, read from its
+  `SDL2.dll` as the Mac plugin does), when more than 1 in 10 recent Presents
+  wait for the display (VSync forced by the graphics driver), while the plugin
+  waits (60 Hz VSync, a BarSteak session), or in `mode = off`. Up to 1.3's
+  first build, any one Present of 1.5 ms in the last 60 counted as VSync on,
+  so a stray slow frame stopped extra frames with VSync unticked.
+- `remote.log` has a line with frames/s, extra frames/s and steps/s 10 s after
+  smoothing starts, then every `log_every` s.
 - The camera and animations get the time since the frame before, so they move
   evenly. Over each stretch, the times add up to the game's own.
 

@@ -235,7 +235,8 @@ class Game:
         if o['vsync_ms']:
             self.now_ms = math.ceil(self.now_ms / o['vsync_ms']) * o['vsync_ms']
         else:
-            self.now_ms += o['present_ms']
+            pm = o['present_ms']
+            self.now_ms += pm() if callable(pm) else pm
         self.shown.append(self.now_ms)
 
 
@@ -291,6 +292,10 @@ class FakeNative:
         self.game.now_ms = max(self.game.now_ms, self.due)
 
     hires = True          # Windows 10 1803+: a high-resolution timer for pacing
+    interval = None       # SDL_GL_GetSwapInterval(); None: SDL could not be asked (Present times decide)
+
+    def swap_interval(self):
+        return self.interval
 
     def yield_cpu(self):
         self.game.now_ms += 0.05

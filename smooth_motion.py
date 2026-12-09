@@ -30,8 +30,11 @@ a second in all. Each is a draw only: no input is read, nothing is updated,
 stepped or sent. A Windows timer started at the moment of the game's sleep, for
 the same ms, wakes the game; an extra frame is only started when it will be
 done 1 ms before then. One that runs long pauses extra frames for 2 s (longer
-each time it happens again). No extra frames with VSync on (the plugin sees
-Present wait) or while the plugin is waiting. fps_max = 0: none.
+each time it happens again). No extra frames with VSync on (the game's swap
+interval, read from its SDL2.dll), when most Presents wait for the display
+(VSync forced by the graphics driver), or while the plugin is waiting.
+fps_max = 0: none. remote.log has a frames/extra/steps line 10 s after
+smoothing starts, then every log_every s.
 
 DRAW-ONLY: positions are changed only while the game draws a frame (from
 XDL_Clear to XDL_Present) and put back before the next frame's input and step.
@@ -82,8 +85,12 @@ HOOKS_MARK = '_smooth_motion_hooks'
 # Extra frames (fps_max): drawn only inside the game's own sleep between steps.
 FPS_MAX_LIMIT = 300        # fps_max is clamped to 0..300 (0: no extra frames)
 RESERVE_S = 0.001          # an extra frame must be done this long before the game's sleep would end
-PRESENT_VSYNC_S = 0.0015   # a Present longer than this in the last PRESENT_SAMPLES frames: VSync is on
+PRESENT_VSYNC_S = 0.0015   # a Present this long waited for the display
 PRESENT_SAMPLES = 60
+PRESENT_WAIT_SHARE = 0.1   # more than this share of the last PRESENT_SAMPLES Presents waited: no extra frames
+INTERVAL_READ_S = 0.25     # how often the game's swap interval (VSync) is read again
+EXPLAIN_GAP_S = 5.0        # the on-screen line is not re-explained more often than this
+FIRST_STATS_S = 10.0       # the first frames/steps line in remote.log, this long after smoothing starts
 COST_SAMPLES = 16          # recent frames whose longest draw is the next extra frame's estimate
 CREDIT_MAX = 2.0           # frames of fps_max budget that can be saved up
 PAUSE_S = (2.0, 60.0)      # extra frames pause after one ran late: first, longest (doubles each time)
@@ -450,9 +457,26 @@ class Frames(object):
         self.credit = max(-CREDIT_MAX, self.credit - 1.0)
         self.last_start = now
 
-    def vsync_off(self):
+    def extras_why(self):
+        """None when extra frames may run, else why not: 'vsync' (the game's
+        VSync is on), 'driver' (VSync is off in the game but Presents wait for
+        the display: the graphics driver's VSync?) or 'measuring'. VSync is the
+        game's own swap interval, as on the Mac (USER-REPORTED 2026-12-09: 1.2
+        decided by Present times alone, and any one Present of 1.5 ms in the
+        last 60 counted as VSync on)."""
+        interval = self.native.swap_interval()
+        if interval:                        # 1, or -1 (adaptive)
+            return 'vsync'
         p = self.presents
-        return len(p) >= PRESENT_SAMPLES // 2 and max(p) < PRESENT_VSYNC_S
+        if len(p) < PRESENT_SAMPLES // 2:
+            return 'measuring'
+        waited = sum(1 for s in p if s >= PRESENT_VSYNC_S)
+        if waited > len(p) * PRESENT_WAIT_SHARE:
+            return 'vsync' if interval is None else 'driver'
+        return None
+
+    def vsync_off(self):
+        return self.extras_why() is None
 
     def wanted(self, now):
         return (self.fps_max > 0 and now >= self.pause_until and self.stage is not None
@@ -679,6 +703,7 @@ class Native(object):
         self.box = box
         for name in CALLS:
             self.site(name)         # the game's call or ours; anything else raises
+        self._get_interval, self._interval, self._interval_at = False, None, -1e9
 
     def _make_box(self):
         box = {'on_sleep': None, 'on_draw': None}
@@ -799,6 +824,38 @@ class Native(object):
     def now_ms(self):
         return self.box['now']()
 
+    def _find_interval(self):
+        """SDL_GL_GetSwapInterval of the SDL2.dll the game has loaded (nothing is loaded here)."""
+        try:
+            ctypes, k = self.ctypes, self.kernel
+            k.GetModuleHandleW.restype = ctypes.c_void_p
+            k.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+            k.GetProcAddress.restype = ctypes.c_void_p
+            k.GetProcAddress.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+            sdl = k.GetModuleHandleW('SDL2.dll')
+            address = k.GetProcAddress(sdl, b'SDL_GL_GetSwapInterval') if sdl else None
+            return ffi.cast('int(*)(void)', address) if address else None
+        except Exception:
+            logging.exception('Smooth Motion: reading VSync from SDL2.dll failed; Present times decide')
+            return None
+
+    def swap_interval(self):
+        """The game's VSync: 0 off, 1 on, -1 adaptive; None if SDL could not be asked."""
+        now = time.perf_counter()
+        if now - self._interval_at < INTERVAL_READ_S:
+            return self._interval
+        self._interval_at = now
+        if self._get_interval is False:
+            self._get_interval = self._find_interval()
+        if self._get_interval is None:
+            self._interval = None
+        else:
+            try:
+                self._interval = int(self._get_interval())
+            except Exception:
+                self._interval, self._get_interval = None, None
+        return self._interval
+
     def draw(self, stage, dt):
         self.box['draw'](stage, dt)
 
@@ -847,7 +904,8 @@ class Plugin(PluginBase):
         self.notice_until = -1e9
         self.notice_label = None
         self.frames_why = None        # why there are no extra frames, for the notice
-        self.explained_extras = None
+        self.explained_extras = self._explained_at = None
+        self._stats_first = True
         self.read_settings(self.clock())
         self.hooks = install_hooks(getattr(self.refs, 'manager', None), self)
         logging.info('Smooth Motion %s ready: mode %s, fps_max %d%s', VERSION, c.mode, self.fps_max,
@@ -984,22 +1042,34 @@ class Plugin(PluginBase):
         self.notice = (text, color)
         self.notice_until = self.clock() + seconds
 
-    def extras_now(self):
+    def extras_key(self):
+        """Why there are no extra frames ('none', 'fps_max', 'vsync', 'driver'), or None: up to fps_max."""
         f = self.frames
-        return bool(f is not None and not self.fps_stopped and self.fps_max > 0 and f.vsync_off())
+        if f is None or self.fps_stopped:
+            return 'none'
+        if self.fps_max <= 0:
+            return 'fps_max'
+        why = f.extras_why()
+        return None if why == 'measuring' else why
+
+    def extras_now(self):
+        return self.extras_key() is None
 
     def explain(self, state):
         if state == 'active':
-            self.explained_extras = self.extras_now()
-            f = self.frames
-            if f is None or self.fps_stopped:
+            key = self.explained_extras = self.extras_key()
+            self._explained_at = self.clock()
+            if key == 'none':
                 extra = '; no extra frames: %s' % (self.frames_why or 'stopped (remote.log)')
-            elif self.fps_max <= 0:
+            elif key == 'fps_max':
                 extra = '; fps_max = 0, so no extra frames'
-            elif not f.vsync_off():
+            elif key == 'vsync':
                 extra = '; VSync is on, so no extra frames'
+            elif key == 'driver':
+                extra = '; no extra frames: VSync is off, but frames wait for the display (graphics driver VSync?)'
             else:
                 extra = ', up to %d fps' % self.fps_max
+            logging.info('Smooth Motion: on screen: Smooth Motion on (%s%s)', self.mode_name, extra)
             self.announce(0x80ff80, 'Smooth Motion on (%s%s)' % (self.mode_name, extra))
         elif state == 'idle':
             self.announce(0xffd080, 'Smooth Motion: nothing to smooth, every frame is already a step (VSync on?). '
@@ -1010,8 +1080,8 @@ class Plugin(PluginBase):
             self.announce(0xc0c0c0, 'Smooth Motion off (mode = off in config.ini)')
 
     def draw_notice(self, now):
-        if self.state == 'active' and self.explained_extras is not None and \
-                self.extras_now() != self.explained_extras:
+        if self.state == 'active' and self._explained_at is not None and \
+                now - self._explained_at >= EXPLAIN_GAP_S and self.extras_key() != self.explained_extras:
             self.explain('active')      # VSync ticked or unticked, or extra frames stopped
         if self.notice is None or now >= self.notice_until:
             return
@@ -1137,8 +1207,12 @@ class Plugin(PluginBase):
     def onPresent(self):
         now = self.clock()
         line = self.stats.roll(now, self)
-        if line and self.config.log_every > 0 and now - self.stats.logged >= self.config.log_every:
+        gap = self.config.log_every
+        if self._stats_first and self.state == 'active':
+            gap = min(gap, FIRST_STATS_S)
+        if line and self.config.log_every > 0 and now - self.stats.logged >= gap:
             self.stats.logged = now
+            self._stats_first = self._stats_first and self.state != 'active'
             logging.info('Smooth Motion: %s', line)
         if self.config.show_status:
             self.draw_status()
